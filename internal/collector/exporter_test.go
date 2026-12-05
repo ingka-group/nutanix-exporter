@@ -17,7 +17,11 @@ package collector
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
+
+	dto "github.com/prometheus/client_model/go"
 )
 
 func Test_valueToFloat64(t *testing.T) {
@@ -237,5 +241,46 @@ func Test_flattenMap(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func Test_scrapingLabelsFromFile(t *testing.T) {
+	dir := t.TempDir()
+	metricsPath := filepath.Join(dir, "host.yaml")
+	labelsPath := filepath.Join(dir, "host_labels.yaml")
+
+	if err := os.WriteFile(metricsPath, []byte("- name: num_vms\n  help: Number of VMs.\n"), 0o600); err != nil {
+		t.Fatalf("failed to write metrics config: %v", err)
+	}
+	if err := os.WriteFile(labelsPath, []byte("- name: block_model_name\n"), 0o600); err != nil {
+		t.Fatalf("failed to write labels config: %v", err)
+	}
+
+	e := NewExporter("test-cluster", nil, "/v2.0/hosts/", []string{"cluster_name", "host_name"})
+	if err := e.initMetricsFromFile(metricsPath, []string{"cluster_name", "host_name"}); err != nil {
+		t.Fatalf("initMetricsFromFile() error = %v", err)
+	}
+
+	e.updateMetrics(map[string]any{
+		"entities": []any{
+			map[string]any{
+				"name":             "host-01",
+				"num_vms":          float64(12),
+				"block_model_name": "HPE DX360 8SFF G11",
+			},
+		},
+	})
+
+	metric, err := e.metrics["num_vms"].GetMetricWithLabelValues("test-cluster", "host-01", "HPE DX360 8SFF G11")
+	if err != nil {
+		t.Fatalf("GetMetricWithLabelValues() error = %v", err)
+	}
+
+	var pb dto.Metric
+	if err := metric.Write(&pb); err != nil {
+		t.Fatalf("metric.Write() error = %v", err)
+	}
+	if got := pb.GetGauge().GetValue(); got != 12 {
+		t.Errorf("gauge value = %v, want 12", got)
 	}
 }
