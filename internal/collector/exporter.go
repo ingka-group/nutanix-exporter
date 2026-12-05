@@ -18,10 +18,12 @@ package collector
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
-
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -38,6 +40,11 @@ type MetricConfig struct {
 	Help string `yaml:"help"`
 }
 
+// LabelConfig represents one scraped label key in a *_labels.yaml config file
+type LabelConfig struct {
+	Name string `yaml:"name"`
+}
+
 // Exporter is the struct that gets extended by all other exporters
 type Exporter struct {
 	clusterName string
@@ -45,6 +52,7 @@ type Exporter struct {
 	apiPath     string
 	metrics     map[string]*prometheus.GaugeVec
 	labels      []string
+	extraLabels []string
 }
 
 // NewExporter is the constructor for Exporter
@@ -156,6 +164,10 @@ func (e *Exporter) initMetrics(subsystem string, data []byte, labelNames []strin
 		return err
 	}
 
+	allLabels := make([]string, 0, len(labelNames)+len(e.extraLabels))
+	allLabels = append(allLabels, labelNames...)
+	allLabels = append(allLabels, e.extraLabels...)
+
 	for _, m := range metrics {
 		e.metrics[m.Name] = prometheus.NewGaugeVec(
 			prometheus.GaugeOpts{
@@ -164,20 +176,50 @@ func (e *Exporter) initMetrics(subsystem string, data []byte, labelNames []strin
 				Name:      m.Name,
 				Help:      m.Help,
 			},
-			labelNames,
+			allLabels,
 		)
 	}
 
 	return nil
 }
 
-// initMetricsFromFile reads configPath and delegates to initMetrics.
+// initLabels parses optional *_labels.yaml bytes and stores normalized extra label names on e.extraLabels.
+func (e *Exporter) initLabels(data []byte, baseLabels []string) error {
+	var labelConfigs []LabelConfig
+	if err := yaml.Unmarshal(data, &labelConfigs); err != nil {
+		return err
+	}
+
+	extra := make([]string, 0, len(labelConfigs))
+	for _, lc := range labelConfigs {
+		norm := normalizeKey(lc.Name)
+		if norm == "" || slices.Contains(baseLabels, norm) || slices.Contains(extra, norm) {
+			continue
+		}
+		extra = append(extra, norm)
+	}
+	e.extraLabels = extra
+	return nil
+}
+
+// initMetricsFromFile reads configPath (and optional *_labels.yaml) and delegates to initMetrics.
 func (e *Exporter) initMetricsFromFile(configPath string, labelNames []string) error {
 	data, err := os.ReadFile(configPath)
 	if err != nil {
 		return err
 	}
-	subsystem := strings.TrimSuffix(filepath.Base(configPath), filepath.Ext(configPath))
+
+	ext := filepath.Ext(configPath)
+	labelsPath := strings.TrimSuffix(configPath, ext) + "_labels" + ext
+	if labelData, lerr := os.ReadFile(labelsPath); lerr == nil {
+		if err := e.initLabels(labelData, labelNames); err != nil {
+			return err
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return lerr
+	}
+
+	subsystem := strings.TrimSuffix(filepath.Base(configPath), ext)
 	return e.initMetrics(subsystem, data, labelNames)
 }
 
@@ -209,10 +251,27 @@ func (e *Exporter) processEntity(ent map[string]any, isCluster bool) {
 	// Flatten the map (recursively) to get a flat map with nested keys separated by underscores
 	flatEntity := e.flattenMap("", ent)
 
+	// Normalize flatEntity keys once for metric and extra label lookups.
+	normalizedFlat := make(map[string]any, len(flatEntity))
+	for k, v := range flatEntity {
+		normalizedFlat[normalizeKey(k)] = v
+	}
+
+	var extraValues []string
+	if len(e.extraLabels) > 0 {
+		extraValues = make([]string, 0, len(e.extraLabels))
+		for _, labelKey := range e.extraLabels {
+			if rawVal, ok := normalizedFlat[labelKey]; ok && rawVal != nil {
+				extraValues = append(extraValues, fmt.Sprint(rawVal))
+			} else {
+				extraValues = append(extraValues, "")
+			}
+		}
+	}
+
 	// Iterate over the flattened map and update the metrics
-	for key, value := range flatEntity {
-		// Normalize the key and check if we're collecting this metric
-		normKey := normalizeKey(key)
+	for normKey, value := range normalizedFlat {
+		// Check if we're collecting this metric
 		if g, exists := e.metrics[normKey]; exists {
 			// Set label values and update the metric
 			var labelValues []string
@@ -232,6 +291,7 @@ func (e *Exporter) processEntity(ent map[string]any, isCluster bool) {
 					labelValues = []string{e.clusterName, "unknown"}
 				}
 			}
+			labelValues = append(labelValues, extraValues...)
 			g.WithLabelValues(labelValues...).Set(valueToFloat64(value))
 		}
 	}
@@ -246,7 +306,12 @@ func (e *Exporter) processMetadata(metadata map[string]any) {
 		normKey := normalizeKey(key)
 		if g, exists := e.metrics[normKey]; exists {
 			// Set label values and update the metric
-			g.WithLabelValues(e.clusterName, "N/A").Set(valueToFloat64(value))
+			labelValues := make([]string, 0, 2+len(e.extraLabels))
+			labelValues = append(labelValues, e.clusterName, "N/A")
+			for range e.extraLabels {
+				labelValues = append(labelValues, "N/A")
+			}
+			g.WithLabelValues(labelValues...).Set(valueToFloat64(value))
 		}
 	}
 }
